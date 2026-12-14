@@ -22,8 +22,9 @@ jobs:
         with:
           node-version: "22.13.1"
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.93.0"
           targets: x86_64-pc-windows-msvc
       - name: Build collector and Tauri installer
         shell: pwsh
@@ -35,16 +36,13 @@ jobs:
           $installPath = Join-Path $env:RUNNER_TEMP "1688 Cloud Desktop Install"
           $p = Start-Process $installer.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$installPath`"" -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
-          $collector = Get-ChildItem $installPath -Filter "1688-collector.exe" -Recurse | Select-Object -First 1
-          if (!$collector) { throw "Bundled collector missing from installed app at $installPath" }
-          $psi = [Diagnostics.ProcessStartInfo]::new($collector.FullName)
-          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-          $worker = [Diagnostics.Process]::Start($psi)
-          $ready = $worker.StandardOutput.ReadLine()
-          if ($ready -notmatch '"event"\s*:\s*"ready"') { $worker.Kill(); throw "Collector handshake failed: $ready" }
-          $worker.StandardInput.WriteLine('{"action":"shutdown"}'); $worker.StandardInput.Flush()
-          if (!$worker.WaitForExit(15000)) { $worker.Kill(); throw "Collector did not stop cleanly" }
-          Write-Output "Installed collector handshake passed: $ready"
+          $app = Join-Path $installPath "sourcing-desktop.exe"
+          if (!(Test-Path $app)) { throw "Installed desktop executable not found: $app" }
+          $report = Join-Path $env:RUNNER_TEMP "collector-check.txt"
+          $worker = Start-Process $app -WorkingDirectory $env:RUNNER_TEMP -ArgumentList "--check-collector", "`"$report`"" -PassThru
+          if (!$worker.WaitForExit(60000)) { $worker.Kill(); throw "Installed app self-test timed out" }
+          if (Test-Path $report) { Get-Content $report }
+          if ($worker.ExitCode -ne 0 -or !(Test-Path $report)) { throw "Installed app self-test failed: $($worker.ExitCode)" }
       - name: Generate installer checksum
         shell: pwsh
         run: |

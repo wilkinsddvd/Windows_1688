@@ -6,15 +6,45 @@ fn collector_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     #[cfg(windows)] { return Ok(app.path().resolve("1688-collector.exe", tauri::path::BaseDirectory::Resource).map_err(|e| e.to_string())?); }
     #[cfg(not(windows))] { Ok(app.path().resolve("collector/sourcing_collector.py", tauri::path::BaseDirectory::Resource).map_err(|e| e.to_string())?) }
 }
+fn spawn_collector(app: &AppHandle) -> Result<Child, String> {
+    let path=collector_path(app)?;
+    #[cfg(windows)] let mut cmd=Command::new(path);
+    #[cfg(not(windows))] let mut cmd={let mut c=Command::new("python3");c.arg(path);c};
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|format!("启动采集器失败：{e}"))
+ }
+#[cfg(windows)]
+fn check_collector(app: &AppHandle) -> Result<(), String> {
+    let mut child = spawn_collector(app)?;
+    let result = (|| {
+        let mut stdout = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = tx.send(stdout.read_line(&mut line).map(|_| line));
+        });
+        let line = rx.recv_timeout(std::time::Duration::from_secs(20)).map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let event: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if event["event"].as_str() != Some("ready") { return Err("invalid collector handshake".into()); }
+        child.stdin.take().ok_or("missing stdin")?.write_all(b"{\"action\":\"shutdown\"}\n").map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return if status.success() { Ok(()) } else { Err(format!("collector exited: {status}")) };
+            }
+            if std::time::Instant::now() >= deadline { return Err("collector shutdown timed out".into()); }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    })();
+    if result.is_err() { let _ = child.kill(); let _ = child.wait(); }
+    result
+}
 #[tauri::command]
 fn start_collector(app: AppHandle, state: State<Collector>, keyword: String, pages: u32, token: String, category_id: Option<i64>, category_name: Option<String>) -> Result<String,String> {
     let mut slot=state.0.lock().map_err(|e|e.to_string())?;
     if let Some((child,_))=slot.as_mut() { if child.try_wait().map_err(|e|e.to_string())?.is_none(){return Err("采集器已在运行".into())} }
     *slot=None;
-    let path=collector_path(&app)?;
-    #[cfg(windows)] let mut cmd=Command::new(path);
-    #[cfg(not(windows))] let mut cmd={let mut c=Command::new("python3");c.arg(path);c};
-    let mut child=cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|format!("启动采集器失败：{e}"))?;
+    let mut child=spawn_collector(&app)?;
     let stdin=child.stdin.take().ok_or("采集器标准输入不可用")?;
     let stdout=child.stdout.take().ok_or("采集器标准输出不可用")?;
     let handle=app.clone();
@@ -28,4 +58,18 @@ fn start_collector(app: AppHandle, state: State<Collector>, keyword: String, pag
 fn start_login(state:State<Collector>)->Result<(),String>{let mut s=state.0.lock().map_err(|e|e.to_string())?;let (_,stdin)=s.as_mut().ok_or("请先启动采集器")?;stdin.write_all(b"{\"action\":\"start_login\"}\n").map_err(|e|e.to_string())}
 #[tauri::command]
 fn stop_collector(state:State<Collector>)->Result<(),String>{let mut s=state.0.lock().map_err(|e|e.to_string())?;if let Some((mut child,mut stdin))=s.take(){let _=stdin.write_all(b"{\"action\":\"stop\"}\n");let _=child.kill();}Ok(())}
-fn main(){tauri::Builder::default().manage(Collector(Mutex::new(None))).invoke_handler(tauri::generate_handler![start_collector,start_login,stop_collector]).plugin(tauri_plugin_shell::init()).run(tauri::generate_context!()).expect("error while running tauri application");}
+fn main(){tauri::Builder::default().setup(|app| {
+    #[cfg(windows)] {
+        let args: Vec<_> = std::env::args_os().collect();
+        if args.get(1).is_some_and(|arg| arg == "--check-collector") {
+            let result = check_collector(app.handle());
+            let code = if result.is_ok() { 0 } else { 1 };
+            if let Some(report) = args.get(2) {
+                let _ = std::fs::write(report, result.err().unwrap_or_else(|| "ready / shutdown OK".into()));
+            }
+            std::process::exit(code);
+        }
+    }
+    let _ = app;
+    Ok(())
+}).manage(Collector(Mutex::new(None))).invoke_handler(tauri::generate_handler![start_collector,start_login,stop_collector]).plugin(tauri_plugin_shell::init()).run(tauri::generate_context!()).expect("error while running tauri application");}
