@@ -5,3 +5,7 @@ src-tauri/gen
 *.local
 *.tsbuildinfo
 __pycache__
+
+src-tauri/collector-bin/
+/build/
+/1688-collector.spec

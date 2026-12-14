@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "collector-bin/1688-collector.exe": "1688-collector.exe"
+    }
+  }
+}
