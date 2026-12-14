@@ -1,0 +1,2 @@
+selenium==4.29.0
+pyinstaller==6.12.0
