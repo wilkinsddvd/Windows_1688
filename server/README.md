@@ -1,0 +1,1 @@
+在云端 FastAPI 将本模块部署到 Python 模块路径，在现有 app.py 注册 `from register_image_edit import register_image_edit` 和 `register_image_edit(app, authorize)`。运行环境需要 httpx，并用服务端环境变量配置轮换后的 BINBOX_API_KEY。网关应允许约 11 MB JSON 请求体，改图路由的读取超时应至少 190 秒。客户端不会索取或保存 Binbox 密钥。

@@ -816,13 +816,17 @@ class Worker:
     def collect(self, command: dict) -> None:
         self.stop.clear()
         keyword = clean_unicode(str(command.get("keyword", ""))).strip()
-        pages = max(1, min(50, int(command.get("pages", 1))))
+        offer_id = command.get("offer_id") or ""
+        pages = 1 if offer_id else max(1, min(50, int(command.get("pages", 1))))
         max_items = max(1, min(2000, int(command.get("max_items", 500))))
         delay = max(1.0, min(30.0, float(command.get("delay", 3))))
         token = str(command.get("token", ""))
         category_id = command.get("category_id")
         category_name = str(command.get("category_name", ""))[:100]
-        if not keyword:
+        if offer_id and not re.fullmatch(r"[1-9][0-9]{4,19}", offer_id):
+            self.send("error", message="无效的商品编号")
+            return
+        if not keyword and not offer_id:
             self.send("error", message="请输入 1688 搜索关键词。")
             return
         if self.driver is None:
@@ -831,7 +835,7 @@ class Worker:
         run_id = uuid.uuid4().hex
         self.send("started", keyword=keyword, pages=pages, max_items=max_items)
         total_received = total_inserted = total_duplicates = 0
-        previous_ids = None
+        seen_ids = set()
         try:
             self.driver.switch_to.window(self.handle if self.handle in self.driver.window_handles else self.driver.window_handles[-1])
             try:
@@ -845,12 +849,15 @@ class Worker:
                 url = f"{SEARCH_URL}?keywords={quote(keyword)}&charset=utf8"
                 if page > 1:
                     url += f"&beginPage={page}&pageNum={page}"
-                try:
-                    self.driver.get(url)
-                except WebDriverException as exc:
-                    if "timeout" not in str(exc).lower():
-                        raise
-                state, items = self.wait_for_items()
+                if offer_id:
+                    state, items = "ready", [{"offer_id": offer_id}]
+                else:
+                    try:
+                        self.driver.get(url)
+                    except WebDriverException as exc:
+                        if "timeout" not in str(exc).lower():
+                            raise
+                    state, items = self.wait_for_items()
                 if state == "login_required":
                     self.send("login_required", message="1688 登录已失效。请在 Edge 中完成登录，然后再次点击「我已登录，开始采集」。")
                     return
@@ -863,20 +870,20 @@ class Worker:
                     if page == 1:
                         self.send("error", message="未读取到商品。请确认关键词有搜索结果、页面已加载，且未被验证页面拦截。")
                     break
-                current_ids = tuple(item["offer_id"] for item in items)
-                if page > 1 and current_ids == previous_ids:
-                    self.send("paging_stopped", message="下一页与当前页商品相同，已停止翻页。")
-                    return
-                previous_ids = current_ids
                 remaining = max_items - total_received
-                items = items[:remaining]
+                unique = {item["offer_id"]: item for item in items if item["offer_id"] not in seen_ids}
+                if not unique:
+                    self.send("paging_stopped", message=f"第 {page} 页无新商品，已上传 {total_received}/{max_items} 条，请检查搜索结果是否还有下一页。")
+                    return
+                items = list(unique.values())[:remaining]
+                seen_ids.update(item["offer_id"] for item in items)
                 self.send("page_collected", page=page, count=len(items))
                 enriched_items = []
                 for index, item in enumerate(items, start=1):
                     if self.stop.is_set():
                         break
                     self.send("detail_started", page=page, current=index, total=len(items),
-                              offer_id=item["offer_id"], title=item["title"][:80])
+                              offer_id=item["offer_id"], title=item.get("title", "")[:80])
                     detail_state = self.enrich_item_detail(item)
                     if detail_state == "login_required":
                         self.send("login_required", message="采集商品详情时发现 1688 登录已失效。请在 Edge 中登录后再次开始。")
@@ -886,6 +893,9 @@ class Worker:
                         return
                     if detail_state == "unexpected":
                         self.send("error", message="商品详情页跳转到了非目标 1688 商品页面，已停止以避免保存错误数据。")
+                        return
+                    if len(item.get("title", "")) < 2:
+                        self.send("error", message="未读取到有效商品名称，未保存此商品。")
                         return
                     enriched_items.append(item)
                     self.send("detail_collected", page=page, current=index, total=len(items),
@@ -904,7 +914,7 @@ class Worker:
                     total_inserted += int(data.get("inserted", 0))
                     total_duplicates += int(data.get("duplicates", len(chunk) - int(data.get("inserted", 0))))
                     self.send("uploaded", page=page, received=len(chunk), inserted=int(data.get("inserted", 0)),
-                              duplicates=int(data.get("duplicates", 0)), total=total_received)
+                              duplicates=int(data.get("duplicates", 0)), total=total_received, offer_id=offer_id or None)
                     if self.stop.is_set():
                         break
                 if page < pages and not self.stop.is_set() and total_received < max_items:
@@ -913,7 +923,7 @@ class Worker:
             if self.stop.is_set():
                 self.send("stopped", received=total_received, inserted=total_inserted, duplicates=total_duplicates)
             else:
-                self.send("completed", received=total_received, inserted=total_inserted, duplicates=total_duplicates)
+                self.send("completed", received=total_received, inserted=total_inserted, duplicates=total_duplicates, target=max_items)
         except AuthExpired:
             self.send("auth_required", message="软件登录已过期，请退出后重新登录软件，再开始采集。")
         except InterruptedError:

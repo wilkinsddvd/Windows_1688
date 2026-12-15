@@ -65,8 +65,8 @@ fn start_login(app: AppHandle, state: State<Collector>, browser: String) -> Resu
     send_command(app, state, serde_json::json!({"action":"start_login"}))
 }
 #[tauri::command]
-fn start_collector(app: AppHandle, state: State<Collector>, keyword: String, pages: u32, delay: f64, max_items: u32, token: String, category_id: Option<i64>, category_name: Option<String>) -> Result<(), String> {
-    send_command(app, state, serde_json::json!({"action":"collect","keyword":keyword,"pages":pages,"delay":delay,"max_items":max_items,"token":token,"category_id":category_id,"category_name":category_name.unwrap_or_default()}))
+fn start_collector(app: AppHandle, state: State<Collector>, keyword: String, pages: u32, delay: f64, max_items: u32, token: String, category_id: Option<i64>, category_name: Option<String>, offer_id: Option<String>) -> Result<(), String> {
+    send_command(app, state, serde_json::json!({"action":"collect","offer_id":offer_id,"keyword":keyword,"pages":pages,"delay":delay,"max_items":max_items,"token":token,"category_id":category_id,"category_name":category_name.unwrap_or_default()}))
 }
 #[tauri::command]
 fn stop_collector(state: State<Collector>) -> Result<(), String> {
