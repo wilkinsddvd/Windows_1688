@@ -39,25 +39,41 @@ fn check_collector(app: &AppHandle) -> Result<(), String> {
     if result.is_err() { let _ = child.kill(); let _ = child.wait(); }
     result
 }
-#[tauri::command]
-fn start_collector(app: AppHandle, state: State<Collector>, keyword: String, pages: u32, token: String, category_id: Option<i64>, category_name: Option<String>) -> Result<String,String> {
-    let mut slot=state.0.lock().map_err(|e|e.to_string())?;
-    if let Some((child,_))=slot.as_mut() { if child.try_wait().map_err(|e|e.to_string())?.is_none(){return Err("采集器已在运行".into())} }
-    *slot=None;
-    let mut child=spawn_collector(&app)?;
-    let stdin=child.stdin.take().ok_or("采集器标准输入不可用")?;
-    let stdout=child.stdout.take().ok_or("采集器标准输出不可用")?;
-    let handle=app.clone();
-    std::thread::spawn(move||{for line in BufReader::new(stdout).lines().flatten(){if let Ok(value)=serde_json::from_str::<serde_json::Value>(&line){let _=handle.emit("collector-event",value);}}});
-    *slot=Some((child,stdin));
-    let msg=serde_json::json!({"action":"collect","keyword":keyword,"pages":pages,"token":token,"category_id":category_id,"category_name":category_name}).to_string()+"\n";
-    slot.as_mut().unwrap().1.write_all(msg.as_bytes()).map_err(|e|e.to_string())?;
-    Ok("采集任务已发送".into())
+fn send_command(app: AppHandle, state: State<Collector>, command: serde_json::Value) -> Result<(), String> {
+    let mut slot = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some((child, _)) = slot.as_mut() {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() { *slot = None; }
+    }
+    if slot.is_none() {
+        let mut child = spawn_collector(&app)?;
+        let stdin = child.stdin.take().ok_or("采集器标准输入不可用")?;
+        let stdout = child.stdout.take().ok_or("采集器标准输出不可用")?;
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) { let _ = app.emit("collector-event", value); }
+            }
+            let _ = app.emit("collector-event", serde_json::json!({"event":"exited","message":"采集器已退出，请重新启动 Edge"}));
+        });
+        *slot = Some((child, stdin));
+    }
+    let (_, stdin) = slot.as_mut().ok_or("采集器未启动")?;
+    writeln!(stdin, "{command}").map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn start_login(state:State<Collector>)->Result<(),String>{let mut s=state.0.lock().map_err(|e|e.to_string())?;let (_,stdin)=s.as_mut().ok_or("请先启动采集器")?;stdin.write_all(b"{\"action\":\"start_login\"}\n").map_err(|e|e.to_string())}
+fn start_login(app: AppHandle, state: State<Collector>, browser: String) -> Result<(), String> {
+    if browser != "edge" { return Err("当前 Windows 版本支持 Microsoft Edge".into()); }
+    send_command(app, state, serde_json::json!({"action":"start_login"}))
+}
 #[tauri::command]
-fn stop_collector(state:State<Collector>)->Result<(),String>{let mut s=state.0.lock().map_err(|e|e.to_string())?;if let Some((mut child,mut stdin))=s.take(){let _=stdin.write_all(b"{\"action\":\"stop\"}\n");let _=child.kill();}Ok(())}
+fn start_collector(app: AppHandle, state: State<Collector>, keyword: String, pages: u32, delay: f64, max_items: u32, token: String, category_id: Option<i64>, category_name: Option<String>) -> Result<(), String> {
+    send_command(app, state, serde_json::json!({"action":"collect","keyword":keyword,"pages":pages,"delay":delay,"max_items":max_items,"token":token,"category_id":category_id,"category_name":category_name.unwrap_or_default()}))
+}
+#[tauri::command]
+fn stop_collector(state: State<Collector>) -> Result<(), String> {
+    let mut slot = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some((_, stdin)) = slot.as_mut() { stdin.write_all(b"{\"action\":\"stop\"}\n").map_err(|e| e.to_string())?; }
+    Ok(())
+}
 fn main(){tauri::Builder::default().setup(|app| {
     #[cfg(windows)] {
         let args: Vec<_> = std::env::args_os().collect();
