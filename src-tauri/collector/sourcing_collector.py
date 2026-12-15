@@ -43,7 +43,7 @@ EDGE_CANDIDATES = [
 EDGE = next((path for path in EDGE_CANDIDATES if path and Path(path).exists()), EDGE_CANDIDATES[1])
 SEARCH_URL = "https://s.1688.com/selloffer/offer_search.htm"
 LOGIN_URL = "https://login.1688.com/member/signin.htm"
-API_HOST = os.getenv("SOURCING_API_HOST", "ozon.fengcv.cn")
+API_HOST = os.getenv("SOURCING_API_HOST", "squadflash.cn")
 OFFER_RE = re.compile(r"^https?://detail\.1688\.com/offer/([1-9]\d{4,19})\.html(?:[?#]|$)")
 IMAGE_VARIANT_RE = re.compile(
     r"_(?:\d+x\d+(?:q\d+)?|q\d+|sum)(?:\.(?:jpe?g|png|webp))?(?:_\.webp)?$",

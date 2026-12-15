@@ -1,6 +1,6 @@
 # 1688 Cloud Desktop
 
-Tauri 2 + React + TypeScript desktop client for Windows and macOS. The UI uses the shared HTTPS API at `https://ozon.fengcv.cn/sourcing-api`. The bundled Selenium collector is launched by the Tauri process and uses an independent Edge profile on Windows.
+Tauri 2 + React + TypeScript desktop client for Windows and macOS. The UI uses the shared HTTPS API at `https://squadflash.cn/sourcing-api`. The bundled Selenium collector is launched by the Tauri process and uses an independent Edge profile on Windows.
 
 ## Development
 
