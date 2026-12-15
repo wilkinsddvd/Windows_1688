@@ -27,6 +27,9 @@ IS_WINDOWS = os.name == "nt"
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+
 APP_DATA = (
     Path(os.getenv("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "1688Cloud"
     if IS_WINDOWS else Path.home() / "Library/Application Support/1688Cloud"
@@ -401,8 +404,20 @@ return {password_form: !!password, title: document.title || '', text};
 """
 
 
+def clean_unicode(value):
+    """Repair UTF-16 pairs and replace isolated surrogates before UTF-8 IO."""
+    if isinstance(value, str):
+        if re.search(r"[\ud800-\udfff]", value):
+            return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    elif isinstance(value, dict):
+        return {clean_unicode(key): clean_unicode(item) for key, item in value.items()}
+    elif isinstance(value, (list, tuple)):
+        return [clean_unicode(item) for item in value]
+    return value
+
+
 def emit(event: str, **values) -> None:
-    print(json.dumps({"event": event, **values}, ensure_ascii=False), flush=True)
+    print(json.dumps(clean_unicode({"event": event, **values}), ensure_ascii=False), flush=True)
 
 
 def is_blocked(state: dict) -> bool:
@@ -712,7 +727,7 @@ class Worker:
     def _curl_json(path: str, token: str, body: dict) -> tuple[int, dict]:
         if not re.fullmatch(r"[A-Za-z0-9_-]{16,512}", token):
             raise AuthExpired()
-        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        raw = json.dumps(clean_unicode(body), ensure_ascii=False, separators=(",", ":"))
         escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
         config = (
             f'header = "Authorization: Bearer {token}"\n'
@@ -748,7 +763,7 @@ class Worker:
             QUEUE_DIR.chmod(0o700)
         queued = self.queue_path(run_id, page)
         if not queued.exists():
-            write_private(queued, json.dumps(body, ensure_ascii=False))
+            write_private(queued, json.dumps(clean_unicode(body), ensure_ascii=False))
         for attempt in range(1, 4):
             self.send("uploading", page=page, attempt=attempt)
             try:
@@ -800,7 +815,7 @@ class Worker:
 
     def collect(self, command: dict) -> None:
         self.stop.clear()
-        keyword = str(command.get("keyword", "")).strip()
+        keyword = clean_unicode(str(command.get("keyword", ""))).strip()
         pages = max(1, min(50, int(command.get("pages", 1))))
         max_items = max(1, min(2000, int(command.get("max_items", 500))))
         delay = max(1.0, min(30.0, float(command.get("delay", 3))))
