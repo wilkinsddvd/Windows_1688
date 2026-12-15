@@ -69,6 +69,10 @@ fn start_collector(app: AppHandle, state: State<Collector>, keyword: String, pag
     send_command(app, state, serde_json::json!({"action":"collect","offer_id":offer_id,"keyword":keyword,"pages":pages,"delay":delay,"max_items":max_items,"token":token,"category_id":category_id,"category_name":category_name.unwrap_or_default()}))
 }
 #[tauri::command]
+fn resume_collector(app: AppHandle, state: State<Collector>, token: String) -> Result<(), String> {
+    send_command(app, state, serde_json::json!({"action":"resume","token":token}))
+}
+#[tauri::command]
 fn stop_collector(state: State<Collector>) -> Result<(), String> {
     let mut slot = state.0.lock().map_err(|e| e.to_string())?;
     if let Some((_, stdin)) = slot.as_mut() { stdin.write_all(b"{\"action\":\"stop\"}\n").map_err(|e| e.to_string())?; }
@@ -88,4 +92,4 @@ fn main(){tauri::Builder::default().setup(|app| {
     }
     let _ = app;
     Ok(())
-}).manage(Collector(Mutex::new(None))).invoke_handler(tauri::generate_handler![start_collector,start_login,stop_collector]).plugin(tauri_plugin_shell::init()).run(tauri::generate_context!()).expect("error while running tauri application");}
+}).manage(Collector(Mutex::new(None))).invoke_handler(tauri::generate_handler![start_collector,resume_collector,start_login,stop_collector]).plugin(tauri_plugin_shell::init()).run(tauri::generate_context!()).expect("error while running tauri application");}

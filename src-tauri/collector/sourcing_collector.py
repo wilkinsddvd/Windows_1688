@@ -37,6 +37,7 @@ APP_DATA = (
 PROFILE_DIR = APP_DATA / "EdgeProfile"
 PORT_FILE = APP_DATA / "collector-port.txt"
 QUEUE_DIR = APP_DATA / "upload-queue"
+CHECKPOINT_FILE = APP_DATA / "collection-checkpoint.json"
 EDGE_CANDIDATES = [
     os.getenv("EDGE_BINARY", ""),
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -446,6 +447,23 @@ def write_private(path: Path, text: str) -> None:
     os.replace(temporary, path)
 
 
+def read_checkpoint() -> dict | None:
+    try:
+        data = json.loads(CHECKPOINT_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("status") != "paused":
+            return None
+        command = data.get("command")
+        if not isinstance(command, dict) or not data.get("run_id"):
+            return None
+        data["next_page"] = max(1, int(data.get("next_page", 1)))
+        data["seen_ids"] = [str(x) for x in data.get("seen_ids", []) if re.fullmatch(r"[1-9][0-9]{4,19}", str(x))]
+        data["total_received"] = max(0, int(data.get("total_received", 0)))
+        data["pending_items"] = data.get("pending_items", []) if isinstance(data.get("pending_items", []), list) else []
+        return data
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def retryable(status: int) -> bool:
     return status in {404, 408, 425, 429, 500, 502, 503, 504}
 
@@ -813,8 +831,14 @@ class Worker:
                 break
         return recovered
 
-    def collect(self, command: dict) -> None:
+    def collect(self, command: dict, resume: bool = False) -> None:
         self.stop.clear()
+        saved = read_checkpoint() if resume else None
+        if resume and not saved:
+            self.send("error", message="没有可继续的采集断点，请重新开始采集。")
+            return
+        if saved:
+            command = {**saved["command"], **command}
         keyword = clean_unicode(str(command.get("keyword", ""))).strip()
         offer_id = command.get("offer_id") or ""
         pages = 1 if offer_id else max(1, min(50, int(command.get("pages", 1))))
@@ -832,37 +856,46 @@ class Worker:
         if self.driver is None:
             self.send("login_required", message="请先点击「启动 Edge 并登录」，完成 1688 登录后再采集。")
             return
-        run_id = uuid.uuid4().hex
-        self.send("started", keyword=keyword, pages=pages, max_items=max_items)
-        total_received = total_inserted = total_duplicates = 0
-        seen_ids = set()
+        run_id = saved.get("run_id") if saved else uuid.uuid4().hex
+        start_page = int(saved.get("next_page", 1)) if saved else 1
+        seen_ids = set(saved.get("seen_ids", [])) if saved else set()
+        total_received = int(saved.get("total_received", 0)) if saved else 0
+        pending_items = saved.get("pending_items", []) if saved else []
+        self.send("started", keyword=keyword, pages=pages, max_items=max_items, run_id=run_id, resumed=bool(saved))
+        total_inserted = total_duplicates = 0
         try:
             self.driver.switch_to.window(self.handle if self.handle in self.driver.window_handles else self.driver.window_handles[-1])
             try:
                 self.recover_queue(token)
             except AuthExpired:
                 raise
-            for page in range(1, pages + 1):
+            for page in range(start_page, pages + 1):
                 if self.stop.is_set() or total_received >= max_items:
                     break
                 self.send("page_started", page=page, pages=pages)
-                url = f"{SEARCH_URL}?keywords={quote(keyword)}&charset=utf8"
-                if page > 1:
-                    url += f"&beginPage={page}&pageNum={page}"
-                if offer_id:
-                    state, items = "ready", [{"offer_id": offer_id}]
+                if pending_items and page == start_page:
+                    items = pending_items
+                    pending_items = []
                 else:
-                    try:
-                        self.driver.get(url)
-                    except WebDriverException as exc:
-                        if "timeout" not in str(exc).lower():
-                            raise
-                    state, items = self.wait_for_items()
+                    url = f"{SEARCH_URL}?keywords={quote(keyword)}&charset=utf8"
+                    if page > 1:
+                        url += f"&beginPage={page}&pageNum={page}"
+                    if offer_id:
+                        state, items = "ready", [{"offer_id": offer_id}]
+                    else:
+                        try:
+                            self.driver.get(url)
+                        except WebDriverException as exc:
+                            if "timeout" not in str(exc).lower():
+                                raise
+                        state, items = self.wait_for_items()
                 if state == "login_required":
+                    self.save_checkpoint(command, run_id, page, "login_required")
                     self.send("login_required", message="1688 登录已失效。请在 Edge 中完成登录，然后再次点击「我已登录，开始采集」。")
                     return
                 if state == "verification_required":
-                    self.send("verification_required", message="1688 要求安全验证。请在 Edge 中手动完成，然后再次点击「我已登录，开始采集」。")
+                    self.save_checkpoint(command, run_id, page, "verification_required")
+                    self.send("verification_required", message=f"1688 要求安全验证。请在 Edge 中手动完成，然后点击「继续采集」，将从第 {page} 页继续。", run_id=run_id, next_page=page)
                     return
                 if state == "stopped":
                     break
@@ -876,7 +909,6 @@ class Worker:
                     self.send("paging_stopped", message=f"第 {page} 页无新商品，已上传 {total_received}/{max_items} 条，请检查搜索结果是否还有下一页。")
                     return
                 items = list(unique.values())[:remaining]
-                seen_ids.update(item["offer_id"] for item in items)
                 self.send("page_collected", page=page, count=len(items))
                 enriched_items = []
                 for index, item in enumerate(items, start=1):
@@ -886,10 +918,12 @@ class Worker:
                               offer_id=item["offer_id"], title=item.get("title", "")[:80])
                     detail_state = self.enrich_item_detail(item)
                     if detail_state == "login_required":
+                        self.save_checkpoint(command, run_id, page, "login_required", seen_ids, total_received, items)
                         self.send("login_required", message="采集商品详情时发现 1688 登录已失效。请在 Edge 中登录后再次开始。")
                         return
                     if detail_state == "verification_required":
-                        self.send("verification_required", message="采集商品详情时遇到 1688 安全验证。请在 Edge 中完成后再次开始。")
+                        self.save_checkpoint(command, run_id, page, "verification_required", seen_ids, total_received, items)
+                        self.send("verification_required", message=f"采集商品详情时遇到安全验证。请在 Edge 中完成后点击「继续采集」，将从第 {page} 页重新读取并去重。", run_id=run_id, next_page=page)
                         return
                     if detail_state == "unexpected":
                         self.send("error", message="商品详情页跳转到了非目标 1688 商品页面，已停止以避免保存错误数据。")
@@ -911,22 +945,27 @@ class Worker:
                             "category_id": category_id, "category_name": category_name, "items": chunk}
                     data = self.upload_with_retry(token, body, page, run_id)
                     total_received += len(chunk)
+                    seen_ids.update(item["offer_id"] for item in chunk)
                     total_inserted += int(data.get("inserted", 0))
                     total_duplicates += int(data.get("duplicates", len(chunk) - int(data.get("inserted", 0))))
                     self.send("uploaded", page=page, received=len(chunk), inserted=int(data.get("inserted", 0)),
                               duplicates=int(data.get("duplicates", 0)), total=total_received, offer_id=offer_id or None)
                     if self.stop.is_set():
                         break
+                    self.save_checkpoint(command, run_id, page + 1, "working", seen_ids, total_received, [])
                 if page < pages and not self.stop.is_set() and total_received < max_items:
                     if self.stop.wait(delay + random.uniform(0, 0.8)):
                         break
             if self.stop.is_set():
-                self.send("stopped", received=total_received, inserted=total_inserted, duplicates=total_duplicates)
+                self.save_checkpoint(command, run_id, page if "page" in locals() else start_page, "stopped", seen_ids, total_received, [])
+                self.send("stopped", received=total_received, inserted=total_inserted, duplicates=total_duplicates, resumable=True, next_page=page if "page" in locals() else start_page)
             else:
+                CHECKPOINT_FILE.unlink(missing_ok=True)
                 self.send("completed", received=total_received, inserted=total_inserted, duplicates=total_duplicates, target=max_items)
         except AuthExpired:
             self.send("auth_required", message="软件登录已过期，请退出后重新登录软件，再开始采集。")
         except InterruptedError:
+            self.save_checkpoint(command, run_id, page if "page" in locals() else start_page, "stopped", seen_ids, total_received, [])
             self.send("stopped", received=total_received, inserted=total_inserted, duplicates=total_duplicates)
         except WebDriverException as exc:
             text = str(exc).splitlines()[0][:300]
@@ -939,10 +978,33 @@ class Worker:
         except Exception as exc:
             self.send("error", message=str(exc)[:500])
 
+    @staticmethod
+    def save_checkpoint(command: dict, run_id: str, next_page: int, reason: str,
+                        seen_ids: set[str] | list[str] | None = None, total_received: int = 0,
+                        pending_items: list[dict] | None = None) -> None:
+        CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        saved_command = {key: value for key, value in command.items() if key != "token"}
+        write_private(CHECKPOINT_FILE, json.dumps({
+            "status": "paused",
+            "reason": reason,
+            "run_id": run_id,
+            "next_page": next_page,
+            "seen_ids": sorted(seen_ids or []),
+            "total_received": total_received,
+            "pending_items": clean_unicode(pending_items or []),
+            "command": saved_command,
+        }, ensure_ascii=False))
+
     def run(self, listen_stdin: bool = True) -> None:
         if listen_stdin:
             threading.Thread(target=self.listen, daemon=True).start()
         self.send("ready", message="采集服务已就绪。")
+        checkpoint = read_checkpoint()
+        if checkpoint:
+            self.send("checkpoint_available", next_page=checkpoint["next_page"],
+                      keyword=checkpoint["command"].get("keyword", ""),
+                      total_received=checkpoint["total_received"], run_id=checkpoint["run_id"],
+                      reason=checkpoint.get("reason", "paused"))
         while True:
             command = self.commands.get()
             action = command.get("action")
@@ -957,6 +1019,8 @@ class Worker:
                     self.send("error", message=str(exc)[:500])
             elif action == "collect":
                 self.collect(command)
+            elif action == "resume":
+                self.collect(command, resume=True)
             else:
                 self.send("error", message="未知的采集命令。")
 
