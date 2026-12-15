@@ -719,7 +719,7 @@ class Worker:
             'header = "Content-Type: application/json"\n'
             f'data-binary = "{escaped}"\n'
         )
-        url = f"https://{API_HOST}/ops/sourcing-api{path}"
+        url = f"https://{API_HOST}/sourcing-api{path}"
         curl = shutil.which("curl") or ("curl.exe" if IS_WINDOWS else "/usr/bin/curl")
         command = [
             curl, "-q", "--silent", "--proto", "=https",
