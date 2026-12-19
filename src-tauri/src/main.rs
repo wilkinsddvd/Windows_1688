@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod ozon;
 use std::{io::{BufRead, BufReader, Write}, process::{Child, ChildStdin, Command, Stdio}, sync::Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 struct Collector(Mutex<Option<(Child, ChildStdin)>>);
@@ -78,6 +79,19 @@ fn stop_collector(state: State<Collector>) -> Result<(), String> {
     if let Some((_, stdin)) = slot.as_mut() { stdin.write_all(b"{\"action\":\"stop\"}\n").map_err(|e| e.to_string())?; }
     Ok(())
 }
+#[tauri::command]
+#[allow(deprecated)]
+fn open_1688_offer(app: AppHandle, offer_id: String) -> Result<(), String> {
+    use tauri_plugin_shell::ShellExt;
+    if !(5..=20).contains(&offer_id.len()) || offer_id.starts_with('0')
+        || !offer_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("商品编号无效，无法打开 1688 页面".into());
+    }
+    app.shell()
+        .open(format!("https://detail.1688.com/offer/{offer_id}.html"), None)
+        .map_err(|e| format!("无法打开默认浏览器：{e}"))
+}
 fn main(){tauri::Builder::default().setup(|app| {
     #[cfg(windows)] {
         let args: Vec<_> = std::env::args_os().collect();
@@ -92,4 +106,4 @@ fn main(){tauri::Builder::default().setup(|app| {
     }
     let _ = app;
     Ok(())
-}).manage(Collector(Mutex::new(None))).invoke_handler(tauri::generate_handler![start_collector,resume_collector,start_login,stop_collector]).plugin(tauri_plugin_shell::init()).run(tauri::generate_context!()).expect("error while running tauri application");}
+}).manage(Collector(Mutex::new(None))).invoke_handler(tauri::generate_handler![start_collector,resume_collector,start_login,stop_collector,open_1688_offer,ozon::ozon_catalog,ozon::ozon_publish]).plugin(tauri_plugin_shell::init()).run(tauri::generate_context!()).expect("error while running tauri application");}
