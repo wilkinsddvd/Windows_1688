@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+import platform
 from pathlib import Path
 from urllib.parse import quote, urlparse
 from urllib.request import urlopen
@@ -20,6 +21,8 @@ from urllib.request import urlopen
 from selenium import webdriver
 from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.edge.options import Options
+from selenium.webdriver.edge.service import Service
+from selenium.webdriver.common.selenium_manager import SeleniumManager
 
 IS_WINDOWS = os.name == "nt"
 # Frozen Windows subprocesses may inherit the console code page (often cp1252).
@@ -47,7 +50,7 @@ EDGE_CANDIDATES = [
 EDGE = next((path for path in EDGE_CANDIDATES if path and Path(path).exists()), EDGE_CANDIDATES[1])
 SEARCH_URL = "https://s.1688.com/selloffer/offer_search.htm"
 LOGIN_URL = "https://login.1688.com/member/signin.htm"
-API_HOST = os.getenv("SOURCING_API_HOST", "squadflash.cn")
+API_HOST = os.getenv("SOURCING_API_HOST", "xuanpin.wasapi.cn")
 OFFER_RE = re.compile(r"^https?://detail\.1688\.com/offer/([1-9]\d{4,19})\.html(?:[?#]|$)")
 IMAGE_VARIANT_RE = re.compile(
     r"_(?:\d+x\d+(?:q\d+)?|q\d+|sum)(?:\.(?:jpe?g|png|webp))?(?:_\.webp)?$",
@@ -475,6 +478,8 @@ class AuthExpired(Exception):
 class Worker:
     def __init__(self, emit_callback=None) -> None:
         self.driver = None
+        self.driver_path = None
+        self.driver_info = None
         self.port = None
         self.handle = None
         self.stop = threading.Event()
@@ -525,18 +530,85 @@ class Worker:
             sock.bind(("127.0.0.1", 0))
             return sock.getsockname()[1]
 
+    @staticmethod
+    def _version(path: str) -> str:
+        try:
+            result = subprocess.run([path, "--version"], capture_output=True, text=True,
+                                    timeout=8, encoding="utf-8", errors="replace")
+            output = (result.stdout or result.stderr or "").strip()
+            match = re.search(r"(\d+\.\d+\.\d+\.\d+)", output)
+            return match.group(1) if match else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    @staticmethod
+    def _major(version: str) -> str:
+        return version.split(".", 1)[0] if version else ""
+
+    def _driver_service(self) -> Service:
+        if not self.driver_path:
+            raise RuntimeError("EdgeDriver 尚未检查，请先点击“下载/检查 EdgeDriver”。")
+        return Service(executable_path=self.driver_path)
+
     def _attach(self) -> None:
         options = Options()
         options.add_experimental_option("debuggerAddress", f"127.0.0.1:{self.port}")
         options.page_load_strategy = "normal"
-        self.driver = webdriver.Edge(options=options)
+        self.driver = webdriver.Edge(service=self._driver_service(), options=options)
         self.driver.set_page_load_timeout(35)
         handles = self.driver.window_handles
         if not handles:
             raise WebDriverException("Edge 没有可用窗口")
         self.handle = handles[-1]
 
+    def prepare_driver(self) -> dict:
+        """Resolve, verify, and pin a matching EdgeDriver for this worker."""
+        if not Path(EDGE).exists():
+            raise RuntimeError("未找到 Microsoft Edge，请先安装 Edge 或设置 EDGE_BINARY。")
+        edge_version = self._version(EDGE)
+        if not edge_version:
+            raise RuntimeError("无法读取 Microsoft Edge 版本，请先启动或更新 Edge。")
+        cache_dir = APP_DATA / "WebDriverCache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["SE_CACHE_PATH"] = str(cache_dir)
+        manager_error = None
+        try:
+            result = SeleniumManager().binary_paths(["--browser", "MicrosoftEdge"])
+            driver = str(result.get("driver_path") or "")
+        except Exception as exc:
+            manager_error = str(exc).splitlines()[0][:240]
+            driver = ""
+        if not driver or not Path(driver).is_file():
+            # Selenium Manager can fail to reach its version endpoint while a
+            # usable version remains cached. Accept only a verified match.
+            candidates = list(cache_dir.rglob("msedgedriver.exe" if IS_WINDOWS else "msedgedriver"))
+            driver = next((str(item) for item in candidates
+                           if self._major(self._version(str(item))) == self._major(edge_version)), "")
+            if not driver:
+                reason = f"；官方版本接口错误：{manager_error}" if manager_error else ""
+                raise RuntimeError(f"无法获取与 Edge {edge_version} 匹配的 EdgeDriver。请检查网络或代理后重试{reason}")
+        if not driver or not Path(driver).is_file():
+            raise RuntimeError("未找到 EdgeDriver 缓存，请检查网络后重试。")
+        if not IS_WINDOWS:
+            try:
+                Path(driver).chmod(Path(driver).stat().st_mode | 0o111)
+            except OSError as exc:
+                raise RuntimeError(f"EdgeDriver 没有执行权限：{exc}") from exc
+        driver_version = self._version(driver)
+        if not driver_version:
+            raise RuntimeError("EdgeDriver 无法执行或版本未知，请重新下载。")
+        if self._major(edge_version) != self._major(driver_version):
+            raise RuntimeError(f"Edge {edge_version} 与 EdgeDriver {driver_version} 主版本不匹配，请更新驱动。")
+        self.driver_path = driver
+        self.driver_info = {"edge_version": edge_version, "driver_version": driver_version,
+                            "driver_path": driver, "platform": platform.system(),
+                            "architecture": platform.machine(), "source": "selenium_manager_cache"}
+        return {**self.driver_info, "browser": "Microsoft Edge",
+                "message": f"EdgeDriver {driver_version} 已匹配 Edge {edge_version}，可以开始采集。"}
+
     def launch_edge(self) -> None:
+        if not self.driver_path:
+            self.prepare_driver()
         if self.driver is not None:
             try:
                 if self.driver.window_handles:
@@ -1010,7 +1082,13 @@ class Worker:
             action = command.get("action")
             if action == "shutdown":
                 break
-            if action == "start_login":
+            if action == "prepare_driver":
+                try:
+                    result = self.prepare_driver()
+                    self.send("driver_ready", **result)
+                except Exception as exc:
+                    self.send("driver_error", message=("EdgeDriver 下载/检查失败：" + str(exc))[:700])
+            elif action == "start_login":
                 try:
                     self.launch_edge()
                     self.stop.clear()

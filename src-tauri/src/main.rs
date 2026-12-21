@@ -10,9 +10,16 @@ fn collector_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 fn spawn_collector(app: &AppHandle) -> Result<Child, String> {
     let path=collector_path(app)?;
     #[cfg(windows)] let mut cmd=Command::new(path);
-    #[cfg(not(windows))] let mut cmd={let mut c=Command::new("python3");c.arg(path);c};
+    #[cfg(not(windows))] let mut cmd={
+        let check=Command::new("python3").args(["-c","import selenium; print(selenium.__version__)"]).output()
+            .map_err(|_| "找不到 python3。请安装 Python 3 后重启桌面端。".to_string())?;
+        if !check.status.success() {
+            return Err("当前 python3 环境没有 Selenium。请运行 `python3 -m pip install selenium==4.29.0`，然后重启桌面端。".into());
+        }
+        let mut c=Command::new("python3");c.arg("-u").arg(path);c
+    };
     #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|format!("启动采集器失败：{e}"))
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e|format!("启动采集器失败：{e}"))
  }
 #[cfg(windows)]
 fn check_collector(app: &AppHandle) -> Result<(), String> {
@@ -49,16 +56,28 @@ fn send_command(app: AppHandle, state: State<Collector>, command: serde_json::Va
         let mut child = spawn_collector(&app)?;
         let stdin = child.stdin.take().ok_or("采集器标准输入不可用")?;
         let stdout = child.stdout.take().ok_or("采集器标准输出不可用")?;
+        let stderr = child.stderr.take().ok_or("采集器错误输出不可用")?;
+        let error_app=app.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let message=line.trim();
+                if !message.is_empty() { let _=error_app.emit("collector-event",serde_json::json!({"event":"collector_error","message":message.chars().take(700).collect::<String>()})); }
+            }
+        });
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) { let _ = app.emit("collector-event", value); }
             }
-            let _ = app.emit("collector-event", serde_json::json!({"event":"exited","message":"采集器已退出，请重新启动 Edge"}));
+            let _ = app.emit("collector-event", serde_json::json!({"event":"exited","message":"采集器进程已退出。请查看上方错误信息后重试。"}));
         });
         *slot = Some((child, stdin));
     }
     let (_, stdin) = slot.as_mut().ok_or("采集器未启动")?;
     writeln!(stdin, "{command}").map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn prepare_driver(app: AppHandle, state: State<Collector>) -> Result<(), String> {
+    send_command(app, state, serde_json::json!({"action":"prepare_driver"}))
 }
 #[tauri::command]
 fn start_login(app: AppHandle, state: State<Collector>, browser: String) -> Result<(), String> {
@@ -106,4 +125,4 @@ fn main(){tauri::Builder::default().setup(|app| {
     }
     let _ = app;
     Ok(())
-}).manage(Collector(Mutex::new(None))).invoke_handler(tauri::generate_handler![start_collector,resume_collector,start_login,stop_collector,open_1688_offer,ozon::ozon_catalog,ozon::ozon_publish]).plugin(tauri_plugin_shell::init()).run(tauri::generate_context!()).expect("error while running tauri application");}
+}).manage(Collector(Mutex::new(None))).invoke_handler(tauri::generate_handler![prepare_driver,start_collector,resume_collector,start_login,stop_collector,open_1688_offer,ozon::ozon_catalog,ozon::ozon_publish]).plugin(tauri_plugin_shell::init()).run(tauri::generate_context!()).expect("error while running tauri application");}

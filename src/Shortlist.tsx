@@ -51,6 +51,8 @@ export function Shortlist({account,renderImageEdit,renderPublish}:{account:strin
  }
  async function save(product:Selection){await putSelection(account,product);setItems(rows=>rows.map(row=>row.offer_id===product.offer_id?product:row));}
  const saved=items.find(p=>p.offer_id===editing?.offer_id);
+ const dirty=!!editing&&!!saved&&['title','price','source','description'].some(k=>editing[k as keyof Selection]!==saved[k as keyof Selection]);
+ const close=()=>{if(!busy&&(!dirty||confirm('放弃未保存的修改？')))setEditing(undefined)};
  return <>
   {error&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
   <div className="panel"><h2>从商品库添加</h2>
@@ -67,18 +69,18 @@ export function Shortlist({account,renderImageEdit,renderPublish}:{account:strin
     <button disabled={busy} onClick={()=>{if(confirm(`从选品库移除「${p.title}」？`))void act(async()=>{await storage<void>('readwrite',(store,done)=>{store.delete([account,p.offer_id]);done()});setItems(rows=>rows.filter(row=>row.offer_id!==p.offer_id));setNotice('已移除选品')})}}>移除</button>
    </article>)}</div>
   </div>
-  {editing&&saved&&<div className="modal"><article className="detail"><button className="close" onClick={()=>setEditing(undefined)}>×</button><h2>编辑选品</h2>
+  {editing&&saved&&<div className="modal drawer"><article className="detail" role="dialog" aria-modal="true" aria-label="编辑选品"><header className="dialog-header"><h2>编辑选品</h2><button autoFocus onClick={close}>关闭</button></header><div className="dialog-body">
    {error&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
-   <form className="selection-fields" onSubmit={e=>{e.preventDefault();void act(async()=>{if(!editing.title.trim())throw new Error('请输入商品名称');await save({...editing,title:editing.title.trim(),price:editing.price?.trim(),editedImage:saved.editedImage});setNotice('选品资料已保存')})}}>
+   <form id="selection-edit" className="selection-fields" onSubmit={e=>{e.preventDefault();void act(async()=>{if(!editing.title.trim())throw new Error('请输入商品名称');await save({...editing,title:editing.title.trim(),price:editing.price?.trim(),editedImage:saved.editedImage});setNotice('选品资料已保存')})}}>
     <label>商品名称<input required maxLength={500} value={editing.title} onChange={e=>setEditing({...editing,title:e.target.value})}/></label>
     <label>价格<input maxLength={200} placeholder="例如 ¥19.90 或 ¥15–20" value={editing.price||''} onChange={e=>setEditing({...editing,price:e.target.value})}/></label>
     <label>货源<input maxLength={500} value={editing.source||''} onChange={e=>setEditing({...editing,source:e.target.value})}/></label>
     <label>商品详情<textarea rows={5} value={editing.description||''} onChange={e=>setEditing({...editing,description:e.target.value})}/></label>
-    <button disabled={busy}>保存资料</button>
+
    </form>
    {(saved.editedImage||saved.image_url)&&<img className="hero" src={saved.editedImage||imageUrl(saved.image_url)} alt="当前选品主图" referrerPolicy="no-referrer"/>}
    {renderPublish(saved)}
    {renderImageEdit(saved.editedImage||saved.image_url,async image=>{setBusy(true);try{await save({...saved,editedImage:image});setNotice('AI 图片已保存为选品主图')}finally{setBusy(false)}})}
-  </article></div>}
+  </div><footer className="dialog-actions">{dirty&&<span>有未保存的修改</span>}<button type="submit" form="selection-edit" disabled={busy||!dirty}>保存资料</button></footer></article></div>}
  </>;
 }
