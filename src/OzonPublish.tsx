@@ -15,7 +15,7 @@ export function OzonPublish({product,stores}:{product:Product & {editedImage?:st
 function PublishForm({product,store,stores,select}:{product:Product & {editedImage?:string};store:Store;stores:Store[];select:(id:string)=>void}){
  const selected=store.clientId;
  const [draft,D]=useState(()=>initialDraft(product)),[attributes,A]=useState('[]'),[busy,B]=useState(false),[error,E]=useState(''),[result,R]=useState<unknown>(null);
- const [tree,T]=useState<CategoryPair[]>([]),[search,Q]=useState(''),[definitions,G]=useState<{key:string;rows:Definition[]}>();
+ const [tree,T]=useState<CategoryPair[]>([]),[search,Q]=useState(''),[definitions,G]=useState<{key:string;rows:Definition[]}>(),[treeLoaded,L]=useState(false),[treeAt,Z]=useState('');
  const [verified,V]=useState(''),[confirmed,C]=useState(false),[note,N]=useState(''),[dict,H]=useState<{id:number;next:number;more:boolean;rows:{id:number;value:string}[]}>();
  const form=Object.fromEntries(Object.entries(draft.fields).map(([k,v])=>[k,v.value]));
  form.currency_code=store.currency||'';
@@ -57,6 +57,7 @@ function PublishForm({product,store,stores,select}:{product:Product & {editedIma
   if(!/^\d{1,12}(\.\d{1,2})?$/.test(form.price)||Number(form.price)<=0)throw Error('请手填有效销售价');
   const item:Record<string,unknown>={offer_id:offer,name:form.name,price:form.price,currency_code:form.currency_code,vat:form.vat,dimension_unit:'mm',weight_unit:'g'};
   for(const k of ['description_category_id','type_id','width','height','depth','weight']){const n=Number(form[k]);if(!Number.isSafeInteger(n)||n<=0)throw Error(`请确认${fields.find(([id])=>id===k)?.[1]}`);item[k]=n}
+  if(!treeLoaded||!tree.some(x=>x.category===Number(form.description_category_id)&&x.type===Number(form.type_id)))throw Error('所选类目和商品类型不在当前店铺已验证的 Ozon 目录中，请刷新并重新选择');
   if(!defs)throw Error('请读取所选类目与类型的属性定义');
   item.attributes=assertAttributes(attributes,defs);
   if(!verified||verified!==images)throw Error('请先完成当前图片列表的预检');
@@ -72,12 +73,13 @@ function PublishForm({product,store,stores,select}:{product:Product & {editedIma
  <label>目标店铺<select value={selected} onChange={e=>select(e.target.value)}>{stores.map(s=><option key={s.clientId} value={s.clientId}>{s.name}</option>)}</select></label>
  <p>原始标题：{product.title}</p>
  <div className="toolbar">
- <button type="button" onClick={()=>void run(async()=>{const base=initialDraft(product);D(prev=>({...base,images:prev.images||base.images,fields:{...base.fields,...Object.fromEntries(Object.entries(prev.fields).filter(([,v])=>v.status==='user_confirmed'))}}));C(false);N('已整理商品资料，正在查询 Ozon 类目…');try{T((await storeAction<CategoryPair[]>(store,'category-tree')).data)}finally{N('已整理可用字段；请核对类目、手填售价并检查图片。')}})}>自动填写 Ozon 信息</button>
+ <button type="button" onClick={()=>void run(async()=>{const base=initialDraft(product);D(prev=>({...base,images:prev.images||base.images,fields:{...base.fields,...Object.fromEntries(Object.entries(prev.fields).filter(([,v])=>v.status==='user_confirmed'))}}));C(false);T([]);L(false);N('正在从当前 Ozon 店铺读取目录…');const response=await storeAction<{api_version:string;language:string;fetched_at:string;items:CategoryPair[]}>(store,'category-tree');if(!response.data||!Array.isArray(response.data.items)||!response.data.items.length)throw Error('云端未返回有效类目/类型组合；请检查 Ozon API 权限或云端版本');T(response.data.items);L(true);Z(response.data.fetched_at);N(`已读取 ${response.data.items.length} 个类目/类型组合（${response.data.api_version}，${response.data.fetched_at}）。请选中商品类别。`)}).catch(err=>{E(String(err));N('类目目录读取失败；当前未生成候选 ID。请核对云端 API 版本/店铺权限后重试。')})}>自动填写 Ozon 信息</button>
  <button type="button" onClick={()=>void run(async()=>{await storeAction(store,'draft-save',{source:product.offer_id,draft:{...draft,attributes}});N('草稿已保存')})}>保存草稿</button>
  <button type="button" onClick={()=>void run(async()=>{const {data}=await storeAction<(ReturnType<typeof initialDraft>&{attributes:string})|null>(store,'draft-load',{source:product.offer_id});if(!data){N('没有已保存草稿');return}if(!data.fields||typeof data.images!=='string'||typeof data.attributes!=='string')throw Error('草稿格式不兼容');D({fields:data.fields,images:data.images,imageNote:data.imageNote});A(data.attributes);G(undefined);H(undefined);V('');C(false);N('草稿已恢复，请重新校验')})}>恢复草稿</button>
  </div>
  {note&&<p role="status">{note}</p>}
- {tree.length>0&&<div><p>{choices.length?'候选按词匹配得分排序，请人工确认。':'未找到可靠候选，请按俄语类目名或 ID 搜索。'}</p>
+ <details><summary>高级：手动验证类目 ID 和商品类型 ID</summary><div className="publish-grid"><label>Ozon 类目 ID<input inputMode="numeric" id={`manual-category-${selected}`} /></label><label>商品类型 ID<input inputMode="numeric" id={`manual-type-${selected}`} /></label></div><button type="button" onClick={()=>{const cat=Number((document.getElementById(`manual-category-${selected}`) as HTMLInputElement).value),typ=Number((document.getElementById(`manual-type-${selected}`) as HTMLInputElement).value);if(!treeLoaded||!tree.some(x=>x.category===cat&&x.type===typ)){E('该 ID 组合不在当前店铺已读取的 Ozon 目录中；请刷新目录或重新选择。');return}D(d=>({...d,fields:{...d.fields,description_category_id:field(String(cat),'当前店铺 Ozon 目录 · 手动选取','user_confirmed'),type_id:field(String(typ),'当前店铺 Ozon 目录 · 手动选取','user_confirmed')}}));G(undefined);A('[]');C(false);E('')}}>验证并使用此组合</button></details>
+ {tree.length>0&&<div><p>当前店铺目录：{treeAt} · 共 {tree.length} 个类目/类型组合。<button type="button" onClick={()=>void run(async()=>{L(false);const response=await storeAction<{api_version:string;fetched_at:string;items:CategoryPair[]}>(store,'category-tree');if(!Array.isArray(response.data.items)||!response.data.items.length)throw Error('目录为空');T(response.data.items);L(true);Z(response.data.fetched_at);G(undefined);A('[]');C(false);N(`目录已刷新（${response.data.fetched_at}），请重新确认类目。`)})}>刷新目录</button></p><p>{choices.length?'候选按词匹配得分排序，请人工确认。':'未找到可靠候选，请按俄语类目名或 ID 搜索。'}</p>
  <input aria-label="搜索 Ozon 类目" placeholder="俄语类目名 / ID" value={search} onChange={e=>Q(e.target.value)}/>
  {(search.trim()?tree.filter(r=>`${r.label} ${r.category} ${r.type}`.toLowerCase().includes(search.trim().toLowerCase())).slice(0,25):choices).map(r=><button type="button" key={`${r.category}:${r.type}`} onClick={()=>{edit('description_category_id',String(r.category));edit('type_id',String(r.type));D(d=>({...d,fields:{...d.fields,description_category_id:field(String(r.category),r.label,'user_confirmed'),type_id:field(String(r.type),r.label,'user_confirmed')}}))}}>{r.label}{'score' in r?` · ${r.score}/100（${'matched' in r?r.matched:''}）`:''}</button>)}</div>}
  {[['商品与类目',0,4],['销售与税率',4,7],['包装尺寸与重量',7,11]].map(([title,start,end])=><fieldset key={title}><legend>{title}</legend><div className="publish-grid">{fields.slice(Number(start),Number(end)).map(([id,label])=>{const f:Field|undefined=draft.fields[id];return <label key={id}>{label}<input value={form[id]||''} readOnly={id==='currency_code'} onChange={e=>edit(id,e.target.value.trimStart())}/><small>{f?`${({auto_filled:'自动填写',user_confirmed:'人工填写',inferred:'推断值，须确认',conflict:'候选冲突',missing:'缺失'})[f.status]} · ${f.source}`:id==='price'?'人工填写':id==='vat'||id==='currency_code'?`店铺配置 ${store.preferencesUpdatedAt||''}`:'待选类目'}</small></label>})}</div></fieldset>)}
@@ -87,11 +89,14 @@ function PublishForm({product,store,stores,select}:{product:Product & {editedIma
  const urls=imageUrls(images);V('');if(urls.length<1||urls.length>50)throw Error('请填写 1–50 张图片');
  for(const [i,text] of urls.entries()){
   const url=new URL(text);if(url.protocol!=='https:'||url.username||url.password||!/(?:\.[a-z]{2,})$/i.test(url.hostname)||/\.(local|internal|localhost)$/i.test(url.hostname))throw Error(`第 ${i+1} 张图片不是公网 HTTPS 链接`);
-  const r=await fetch(url,{credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(7000)}).catch(()=>null);
-  if(!r?.ok||!/^image\/(jpeg|png)(;|$)/i.test(r.headers.get('content-type')||'')){await r?.body?.cancel();throw Error(`第 ${i+1} 张图片不可访问、限制跨域或格式不支持，请更换图床链接`)}
+  const signal=AbortSignal.timeout(7000);
+  const r=await fetch(url,{credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal}).catch(()=>{throw Error(signal.aborted?`第 ${i+1} 张图片读取超时`:`第 ${i+1} 张图片无法由桌面端验证（网络、重定向或 CORS）。这不代表 Ozon 无法读取；请使用允许跨域读取的图床。`)});
+  if(!r.ok||!/^image\/(jpeg|png)(;|$)/i.test(r.headers.get('content-type')||'')){await r.body?.cancel();throw Error(!r.ok?`第 ${i+1} 张图片返回 HTTP ${r.status}${[401,403].includes(r.status)?'（需要授权或被拒绝）':''}`:`第 ${i+1} 张图片响应格式不是 JPG 或 PNG`)}
   const reader=r.body?.getReader();if(!reader)throw Error(`第 ${i+1} 张图片为空`);
-  let size=0;try{while(true){const chunk=await reader.read();if(chunk.done)break;size+=chunk.value.length;if(size>10*1024*1024)throw Error(`第 ${i+1} 张图片超过预检上限 10 MB`)}}finally{await reader.cancel()}
+  const chunks:Uint8Array<ArrayBuffer>[]=[];let size=0;
+  try{while(true){const chunk=await reader.read();if(chunk.done)break;size+=chunk.value.length;if(size>10*1024*1024)throw Error(`第 ${i+1} 张图片超过预检上限 10 MB`);chunks.push(new Uint8Array(chunk.value))}}catch(e){if(signal.aborted)throw Error(`第 ${i+1} 张图片读取超时`);throw e}finally{await reader.cancel().catch(()=>{})}
   if(!size)throw Error(`第 ${i+1} 张图片为空`);
+  const decoded=await createImageBitmap(new Blob(chunks)).catch(()=>{throw Error(`第 ${i+1} 张图片内容无法解码`)});decoded.close();
  }
  V(images);N(`图片预检通过：${urls.length} 张`);
  })}>预检图片</button>

@@ -47,7 +47,15 @@ EDGE_CANDIDATES = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ]
-EDGE = next((path for path in EDGE_CANDIDATES if path and Path(path).exists()), EDGE_CANDIDATES[1])
+def resolve_edge_binary() -> str:
+    candidates = [p for p in EDGE_CANDIDATES if p and Path(p).exists()]
+    if candidates:
+        return candidates[0]
+    if IS_WINDOWS:
+        raise RuntimeError("未检测到 Microsoft Edge。请安装 Edge，或设置 EDGE_BINARY 指向 msedge.exe。")
+    return ""
+
+EDGE = resolve_edge_binary()
 SEARCH_URL = "https://s.1688.com/selloffer/offer_search.htm"
 LOGIN_URL = "https://login.1688.com/member/signin.htm"
 API_HOST = os.getenv("SOURCING_API_HOST", "xuanpin.wasapi.cn")
@@ -563,8 +571,8 @@ class Worker:
 
     def prepare_driver(self) -> dict:
         """Resolve, verify, and pin a matching EdgeDriver for this worker."""
-        if not Path(EDGE).exists():
-            raise RuntimeError("未找到 Microsoft Edge，请先安装 Edge 或设置 EDGE_BINARY。")
+        if not EDGE or not Path(EDGE).exists():
+            raise RuntimeError("未检测到 Microsoft Edge。请安装 Edge，或设置 EDGE_BINARY 指向 msedge.exe。")
         edge_version = self._version(EDGE)
         if not edge_version:
             raise RuntimeError("无法读取 Microsoft Edge 版本，请先启动或更新 Edge。")
@@ -572,21 +580,31 @@ class Worker:
         cache_dir.mkdir(parents=True, exist_ok=True)
         os.environ["SE_CACHE_PATH"] = str(cache_dir)
         manager_error = None
-        try:
-            result = SeleniumManager().binary_paths(["--browser", "MicrosoftEdge"])
-            driver = str(result.get("driver_path") or "")
-        except Exception as exc:
-            manager_error = str(exc).splitlines()[0][:240]
-            driver = ""
-        if not driver or not Path(driver).is_file():
-            # Selenium Manager can fail to reach its version endpoint while a
-            # usable version remains cached. Accept only a verified match.
-            candidates = list(cache_dir.rglob("msedgedriver.exe" if IS_WINDOWS else "msedgedriver"))
-            driver = next((str(item) for item in candidates
-                           if self._major(self._version(str(item))) == self._major(edge_version)), "")
-            if not driver:
-                reason = f"；官方版本接口错误：{manager_error}" if manager_error else ""
-                raise RuntimeError(f"无法获取与 Edge {edge_version} 匹配的 EdgeDriver。请检查网络或代理后重试{reason}")
+        driver = ""
+        source = ""
+        # A user supplied driver is the reliable offline path on Windows.
+        explicit = os.getenv("EDGEDRIVER_BINARY", "").strip()
+        candidates = [Path(explicit)] if explicit else []
+        candidates += sorted(cache_dir.rglob("msedgedriver.exe" if IS_WINDOWS else "msedgedriver"), key=lambda x: x.stat().st_mtime, reverse=True)
+        for candidate in candidates:
+            version = self._version(str(candidate)) if candidate.is_file() else ""
+            if version and self._major(version) == self._major(edge_version):
+                driver, source = str(candidate), "local" if explicit else "cache"
+                break
+        if not driver:
+            try:
+                result = SeleniumManager().binary_paths(["--browser", "MicrosoftEdge"])
+                candidate = str(result.get("driver_path") or "")
+                version = self._version(candidate) if candidate else ""
+                if version and self._major(version) == self._major(edge_version):
+                    driver, source = candidate, "selenium_manager"
+                elif candidate:
+                    manager_error = f"返回驱动版本 {version or '未知'} 与 Edge {edge_version} 不匹配"
+            except Exception as exc:
+                manager_error = str(exc).splitlines()[0][:240]
+        if not driver:
+            reason = f"；Selenium Manager：{manager_error}" if manager_error else ""
+            raise RuntimeError(f"无法获取与 Edge {edge_version} 主版本匹配的 EdgeDriver。可选择本地 msedgedriver.exe 或检查网络/代理{reason}")
         if not driver or not Path(driver).is_file():
             raise RuntimeError("未找到 EdgeDriver 缓存，请检查网络后重试。")
         if not IS_WINDOWS:
@@ -602,7 +620,7 @@ class Worker:
         self.driver_path = driver
         self.driver_info = {"edge_version": edge_version, "driver_version": driver_version,
                             "driver_path": driver, "platform": platform.system(),
-                            "architecture": platform.machine(), "source": "selenium_manager_cache"}
+                            "architecture": platform.machine(), "source": source}
         return {**self.driver_info, "browser": "Microsoft Edge",
                 "message": f"EdgeDriver {driver_version} 已匹配 Edge {edge_version}，可以开始采集。"}
 

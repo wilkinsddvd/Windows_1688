@@ -1,6 +1,7 @@
 import base64
 import binascii
 from threading import Lock
+from pathlib import Path
 
 import httpx
 from fastapi import Depends, HTTPException
@@ -30,7 +31,12 @@ def register_image_edit(app, authorize):
 
     @app.post('/image-edits', dependencies=[Depends(authorize)])
     def edit_image(body: EditInput):
-        key = os.getenv('BINBOX_API_KEY')
+        key = os.getenv('BINBOX_API_KEY', '').strip()
+        if not key:
+            try:
+                key = Path('/srv/sourcing/.binbox-api-key').read_text(encoding='ascii').strip()
+            except (OSError, UnicodeError):
+                key = ''
         if not key:
             raise HTTPException(503, '云端未配置 Binbox 密钥')
         try:
